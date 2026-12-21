@@ -38,8 +38,10 @@ class VanishRegistry:
     def is_vanished(self, player_uuid: UUID) -> bool:
         return player_uuid in self._vanished
 
-    def can_see_vanished(self, player_uuid: UUID, scoreboard_tags: object) -> bool:
-        if self.is_vanished(player_uuid):
+    def can_see_vanished(
+        self, player_uuid: UUID, scoreboard_tags: object, is_op: bool = False
+    ) -> bool:
+        if is_op or self.is_vanished(player_uuid):
             return True
         try:
             return self.admin_tag in scoreboard_tags  # type: ignore[operator]

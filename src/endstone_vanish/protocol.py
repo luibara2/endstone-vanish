@@ -21,6 +21,7 @@ PLAYER_LIST = 63
 PLAYER_SKIN = 93
 PLAYER_LOCATION = 326
 LOCATOR_BAR = 341
+VERIFIED_PACKETS = frozenset({ADD_PLAYER, PLAYER_LIST, PLAYER_LOCATION, LOCATOR_BAR})
 
 
 class ProtocolError(ValueError):
@@ -581,16 +582,20 @@ class PacketCache:
         self.locator_add: dict[UUID, bytes] = {}
         self._actor_uuids: dict[int, UUID] = {}
 
-    def capture(self, packet_id: int, payload: bytes) -> None:
+    def capture(self, packet_id: int, payload: bytes) -> bool:
+        """Cache a packet; return True when a PlayerList add entry parsed exactly."""
         if packet_id == ADD_PLAYER:
             player_uuid, _name, _runtime_id = parse_add_player_header(payload)
             self.add_player[player_uuid] = bytes(payload)
         elif packet_id == PLAYER_LIST:
+            verified = False
             for entry in parse_player_list(payload):
                 if entry.is_add:
+                    verified = True
                     self.player_list_add[entry.uuid] = entry.raw
                 elif entry.is_remove:
                     self.forget(entry.uuid)
+            return verified
         elif packet_id == PLAYER_SKIN:
             reader = BufferReader(payload)
             self.player_skin[reader.uuid()] = bytes(payload)
@@ -607,6 +612,7 @@ class PacketCache:
                     self.locator_add.pop(entry.group, None)
                 else:
                     self.locator_add[entry.group] = entry.raw
+        return False
 
     def ready(self, player_uuid: UUID) -> bool:
         return player_uuid in self.add_player and player_uuid in self.player_list_add

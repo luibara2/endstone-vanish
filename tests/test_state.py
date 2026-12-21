@@ -54,6 +54,8 @@ class RegistryTests(unittest.TestCase):
         self.assertTrue(self.registry.can_see_vanished(other, ["staff"]))
         self.assertFalse(self.registry.can_see_vanished(other, ["admin"]))
         self.assertFalse(self.registry.can_see_vanished(other, None))
+        self.assertTrue(self.registry.can_see_vanished(other, [], True))
+        self.assertFalse(self.registry.can_see_vanished(other, [], False))
 
     def test_clear_returns_previous_sessions(self) -> None:
         self.registry.vanish(self.identity)

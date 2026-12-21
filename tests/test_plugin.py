@@ -235,14 +235,34 @@ class VanishPluginTests(unittest.TestCase):
             parameter = next(iter(inspect.signature(getattr(self.plugin, handler_name)).parameters.values()))
             self.assertTrue(inspect.isclass(parameter.annotation), handler_name)
 
-    def test_unsupported_protocol_refuses_before_registering(self) -> None:
+    def test_unsupported_protocol_enables_pending_and_blocks_vanish(self) -> None:
         plugin = VanishPlugin()
         plugin.server = FakeServer([], protocol_version=9999)
         plugin.config = {}
         plugin.logger = FakeLogger()
-        with self.assertRaisesRegex(RuntimeError, "refuses to enable"):
-            plugin.on_enable()
-        self.assertEqual(plugin.registered, [])
+        plugin.on_enable()
+        self.assertTrue(plugin.registered)
+        self.assertFalse(plugin._guard.usable)
+        sender = FakePlayer("Alice", str(UUID(int=1)), 1, 1)
+        self.assertTrue(plugin.on_command(sender, Command("vanish"), []))
+        self.assertIn("verifying", str(sender.messages[-1]))
+        self.assertFalse(plugin._registry.is_vanished(UUID(int=1)))
+
+    def test_failed_guard_blocks_vanish_and_warns_staff_on_join(self) -> None:
+        plugin = VanishPlugin()
+        plugin.server = FakeServer([], protocol_version=9999)
+        plugin.config = {}
+        plugin.logger = FakeLogger()
+        plugin.on_enable()
+        plugin._guard.record_failure("layout")
+        sender = FakePlayer("Alice", str(UUID(int=1)), 1, 1)
+        plugin.on_command(sender, Command("vanish"), [])
+        self.assertIn("disabled", str(sender.messages[-1]))
+        sender.is_op = True
+        plugin.server.online_players.append(sender)
+        sender.messages.clear()
+        plugin._warn_joined_staff(sender)
+        self.assertIn("disabled", str(sender.messages[-1]))
 
     def test_malformed_config_warns_and_uses_defaults(self) -> None:
         plugin = VanishPlugin()

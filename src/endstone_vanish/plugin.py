@@ -18,6 +18,7 @@ from endstone.event import (
 )
 from endstone.plugin import Plugin
 
+from .guard import GuardState, ProtocolGuard
 from .protocol import (
     PLAYER_LIST,
     PacketCache,
@@ -25,6 +26,7 @@ from .protocol import (
     ReplayProfile,
     SUPPORTED_PROTOCOL,
     LOCATOR_BAR,
+    VERIFIED_PACKETS,
     filter_locator_bar,
     filter_player_list,
     packet_mentions_hidden,
@@ -55,11 +57,7 @@ class VanishPlugin(Plugin):
 
     def on_enable(self) -> None:
         protocol = int(self.server.protocol_version)
-        if protocol != SUPPORTED_PROTOCOL:
-            raise RuntimeError(
-                "Vanish refuses to enable: Bedrock protocol "
-                f"{protocol} is unsupported (required: {SUPPORTED_PROTOCOL})."
-            )
+        self._guard = ProtocolGuard(protocol, SUPPORTED_PROTOCOL)
 
         self.save_default_config()
         settings, warnings = load_settings(self.config)
@@ -81,10 +79,16 @@ class VanishPlugin(Plugin):
             delay=settings.sync_period_ticks,
             period=settings.sync_period_ticks,
         )
-        self.logger.info(
-            f"Vanish enabled for protocol {SUPPORTED_PROTOCOL} "
-            f"(admin tag: {settings.admin_tag})."
-        )
+        if self._guard.is_tested_protocol:
+            self.logger.info(
+                f"Vanish enabled for protocol {protocol} (admin tag: {settings.admin_tag})."
+            )
+        else:
+            self.logger.warning(
+                f"Vanish: protocol {protocol} differs from the tested "
+                f"{SUPPORTED_PROTOCOL}. /vanish stays off until a live packet check "
+                "passes (the next player join)."
+            )
 
     def on_disable(self) -> None:
         registry = getattr(self, "_registry", None)
@@ -127,6 +131,12 @@ class VanishPlugin(Plugin):
         player_uuid = self._uuid(sender)
         if self._registry.is_vanished(player_uuid):
             return self._leave_vanish(sender)
+        if not self._guard.usable:
+            if self._guard.state is GuardState.FAILED:
+                sender.send_message(f"§c{self._guard.admin_message()}")
+            else:
+                sender.send_message(f"§e{self._guard.pending_message()}")
+            return True
         return self._enter_vanish(sender)
 
     def _enter_vanish(self, player: Player) -> bool:
@@ -134,7 +144,7 @@ class VanishPlugin(Plugin):
         identity = self._identity(player)
         if self._cache.ensure_fallback(identity, self._replay_profile(player)):
             self.logger.warning(
-                "Server-authored replay was unavailable; using a protocol-2168 "
+                f"Server-authored replay was unavailable; using a protocol-{SUPPORTED_PROTOCOL} "
                 "fallback until the server emits replacement packets."
             )
         regular_viewers = [
@@ -191,9 +201,19 @@ class VanishPlugin(Plugin):
             return
 
         try:
-            self._cache.capture(event.packet_id, event.payload)
-        except ProtocolError:
+            added = self._cache.capture(event.packet_id, event.payload)
+            if added and self._guard.record_success():
+                self.logger.info(
+                    f"Vanish: live packet check passed on protocol {self._guard.protocol}; "
+                    "/vanish is enabled."
+                )
+        except ProtocolError as error:
             self._warn_packet_once(event.packet_id, "could not cache malformed payload")
+            if event.packet_id in VERIFIED_PACKETS and self._guard.record_failure(
+                f"packet {event.packet_id}: {error}"
+            ):
+                self.logger.error(self._guard.admin_message())
+                self._notify_staff(self._guard.admin_message())
 
         hidden = self._registry.identities()
         if not hidden:
@@ -326,6 +346,28 @@ class VanishPlugin(Plugin):
         # the public (ordinary-viewer) count.
         event.num_players = max(0, event.num_players - len(self._registry.identities()))
 
+    def _is_staff(self, player: Player) -> bool:
+        if bool(getattr(player, "is_op", False)):
+            return True
+        try:
+            return self._registry.admin_tag in getattr(player, "scoreboard_tags", ())
+        except TypeError:
+            return False
+
+    def _notify_staff(self, message: str) -> None:
+        for player in list(self.server.online_players):
+            if self._is_staff(player):
+                player.send_message(message)
+
+    def _warn_joined_staff(self, player: Player) -> None:
+        if self._guard.state is not GuardState.FAILED:
+            return
+        try:
+            if player in self.server.online_players and self._is_staff(player):
+                player.send_message(f"§c{self._guard.admin_message()}")
+        except (ReferenceError, RuntimeError):
+            return
+
     def _initialize_joined_viewer(self, player: Player) -> None:
         try:
             # The player may have left during the one-tick initialization delay.
@@ -333,6 +375,7 @@ class VanishPlugin(Plugin):
                 return
             privileged = self._is_privileged(player)
             self._viewer_access[self._uuid(player)] = privileged
+            self._warn_joined_staff(player)
             for identity in self._registry.identities():
                 if identity.uuid == self._uuid(player):
                     continue
@@ -399,7 +442,9 @@ class VanishPlugin(Plugin):
 
     def _is_privileged(self, player: Player) -> bool:
         return self._registry.can_see_vanished(
-            self._uuid(player), getattr(player, "scoreboard_tags", ())
+            self._uuid(player),
+            getattr(player, "scoreboard_tags", ()),
+            bool(getattr(player, "is_op", False)),
         )
 
     @staticmethod
