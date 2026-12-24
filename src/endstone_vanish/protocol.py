@@ -23,6 +23,10 @@ ADD_PLAYER = 12
 REMOVE_ACTOR = 14
 PLAYER_LIST = 63
 PLAYER_SKIN = 93
+COMMAND_OUTPUT = 79
+LEVEL_EVENT_GENERIC = 124
+SLEEPING_PLAYERS_EVENT = 9801
+UPDATE_ABILITIES = 187
 PLAYER_LOCATION = 326
 LOCATOR_BAR = 341
 VERIFIED_PACKETS = frozenset({ADD_PLAYER, PLAYER_LIST, PLAYER_LOCATION, LOCATOR_BAR})
@@ -566,10 +570,10 @@ def fallback_add_player(
 def filter_player_list(
     payload: bytes, hidden: frozenset[UUID], protocol: int
 ) -> bytes | None:
-    """Remove hidden add entries; return None when nothing may be sent."""
+    """Remove hidden entries; return None when nothing may be sent."""
 
     entries = parse_player_list(payload, protocol)
-    kept = [entry.raw for entry in entries if not (entry.is_add and entry.uuid in hidden)]
+    kept = [entry.raw for entry in entries if entry.uuid not in hidden]
     if not kept:
         return None
     if len(kept) == len(entries):
@@ -727,8 +731,7 @@ class PacketCache:
         self._actor_uuids.clear()
 
 
-# Packets whose first field is the referenced player identifier.  RemoveActor is
-# intentionally absent: removals are safe and are required to enforce vanish.
+# Packets whose first field is the referenced player identifier.
 _FIRST_RUNTIME_PACKETS = frozenset(
     {
         18,  # MoveActorAbsolute
@@ -764,6 +767,8 @@ _FIRST_UNIQUE_PACKETS = frozenset(
         155,  # DebugInfo
         182,  # ChangeMobProperty
         325,  # PlayerUpdateEntityOverrides
+        355,  # ClientboundStonecutterSetRecipe
+        357,  # SetPassengerOfBlock
     }
 )
 
@@ -778,12 +783,64 @@ _PRIVACY_AMBIGUOUS_PACKETS = frozenset(
 )
 
 
+_ACTOR_REFERENCE_PACKETS = frozenset({ADD_PLAYER, 13, 15, 39})
+_CHUNK_PACKETS = frozenset({58, 174})
+_NO_ACTOR = encode_varint64(-1)
+_PLAYER_SOUND_SOURCES = frozenset({b"", b"minecraft:player"})
+
+
+def scrub_actor_references(
+    packet_id: int, payload: bytes, identities: tuple[PlayerIdentity, ...]
+) -> bytes:
+    """Replace owner, target and passenger ids of hidden players with "no actor"."""
+
+    if packet_id not in _ACTOR_REFERENCE_PACKETS:
+        return payload
+    for identity in identities:
+        encoded = encode_varint64(identity.actor_id)
+        if len(encoded) >= 5:
+            payload = payload.replace(encoded, _NO_ACTOR)
+    return payload
+
+
+def world_effect_position(
+    packet_id: int, payload: bytes
+) -> tuple[float, float, float] | None:
+    """Return where an effect without a usable actor id happens, if it is one."""
+
+    reader = BufferReader(payload)
+    if packet_id == 25:  # LevelEvent
+        reader.varint(bits=32)
+        return unpack_from("<fff", reader.take(12))
+    if packet_id == 26:  # BlockEvent
+        x, y, z = (reader.varint(bits=32) for _ in range(3))
+        return x + 0.5, y + 0.5, z + 0.5
+    if packet_id == 86:  # PlaySound, position in eighths of a block
+        reader.string_bytes()
+        x, y, z = (reader.varint(bits=32) for _ in range(3))
+        return x / 8, y / 8, z / 8
+    if packet_id == 118:  # SpawnParticleEffect
+        reader.skip(1)
+        reader.varint(bits=64)
+        return unpack_from("<fff", reader.take(12))
+    if packet_id == 123:  # LevelSoundEvent
+        reader.string_bytes()
+        position = unpack_from("<fff", reader.take(12))
+        reader.varint(bits=32)
+        if reader.string_bytes() in _PLAYER_SOUND_SOURCES:
+            return position
+    return None
+
+
 def _contains_hidden_signature(payload: bytes, identities: tuple[PlayerIdentity, ...]) -> bool:
     for identity in identities:
         if uuid_to_wire(identity.uuid) in payload:
             return True
         encoded_name = identity.name.encode("utf-8")
         if encoded_name and encode_uvarint(len(encoded_name)) + encoded_name in payload:
+            return True
+        encoded_xuid = identity.xuid.encode("utf-8")
+        if encoded_xuid and encode_uvarint(len(encoded_xuid)) + encoded_xuid in payload:
             return True
     return False
 
@@ -821,6 +878,8 @@ def _special_actor_ids(packet_id: int, payload: bytes) -> tuple[set[int], set[in
     elif packet_id == 45:  # Respawn: Vec3, state, runtime id
         reader.skip(13)
         runtime.add(reader.uvarint())
+    elif packet_id == UPDATE_ABILITIES:
+        unique.add(unpack_from("<q", reader.take(8))[0])
     elif packet_id == 118:  # SpawnParticleEffect: dimension byte, unique id
         reader.skip(1)
         unique.add(reader.varint())
@@ -929,12 +988,11 @@ def packet_mentions_hidden(
         player_uuid, _name, _runtime_id = parse_add_player_header(payload)
         return player_uuid in hidden_uuids
     if packet_id == REMOVE_ACTOR:
-        return False
+        return _read_first_varint(payload) in actor_ids
     if packet_id == PLAYER_LOCATION:
-        location = parse_player_location(payload)
-        # A hidden-location update removes an existing locator marker and is
-        # therefore safe. Coordinate updates for vanished players are blocked.
-        return location.actor_id in actor_ids and not location.hidden
+        return parse_player_location(payload).actor_id in actor_ids
+    if packet_id == LEVEL_EVENT_GENERIC:
+        return BufferReader(payload).varint(bits=32) == SLEEPING_PLAYERS_EVENT
     if packet_id in _PRIVACY_AMBIGUOUS_PACKETS:
         return True
     if packet_id in _FIRST_RUNTIME_PACKETS and _read_first_uvarint(payload) in runtime_ids:
@@ -943,5 +1001,12 @@ def packet_mentions_hidden(
         return True
     unique, runtime = _special_actor_ids(packet_id, payload)
     if unique & actor_ids or runtime & runtime_ids:
+        return True
+    if packet_id in _CHUNK_PACKETS:
+        return False
+    if packet_id == COMMAND_OUTPUT and any(
+        identity.name and identity.name.encode("utf-8") in payload
+        for identity in identities
+    ):
         return True
     return _contains_hidden_signature(payload, identities)

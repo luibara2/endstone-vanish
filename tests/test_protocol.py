@@ -332,7 +332,7 @@ class PlayerListTests(unittest.TestCase):
         self.assertEqual(len(payload), 19)
         self.assertEqual(payload[:3], b"\x01\x00\x01")
 
-    def test_filter_removes_only_hidden_add_entries(self) -> None:
+    def test_filter_removes_every_hidden_entry(self) -> None:
         hidden = player_list_add_entry(STEVE_UUID, "Steve", 7)
         visible = player_list_add_entry(ALEX_UUID, "Alex", 8)
         remove = player_list_remove(STEVE_UUID)[1:]
@@ -340,8 +340,10 @@ class PlayerListTests(unittest.TestCase):
         filtered = filter_player_list(payload, frozenset({STEVE_UUID}), 2168)
         self.assertIsNotNone(filtered)
         entries = parse_player_list(filtered or b"", 2168)
-        self.assertEqual([entry.uuid for entry in entries], [ALEX_UUID, STEVE_UUID])
-        self.assertTrue(entries[1].is_remove)
+        self.assertEqual([entry.uuid for entry in entries], [ALEX_UUID])
+        self.assertIsNone(
+            filter_player_list(player_list_remove(STEVE_UUID), frozenset({STEVE_UUID}), 2168)
+        )
 
     def test_filter_cancels_packet_when_all_entries_are_hidden_adds(self) -> None:
         payload = player_list_packet([player_list_add_entry()])
@@ -586,9 +588,12 @@ class CacheAndFirewallTests(unittest.TestCase):
         self.assertTrue(packet_mentions_hidden(200, string("Steve"), identities))
         visible_move = encode_uvarint(99) + b"\x00" * 26 + encode_uvarint(99)
         self.assertFalse(packet_mentions_hidden(19, visible_move, identities))
-        self.assertFalse(packet_mentions_hidden(14, encode_varint64(7), identities))
+        self.assertTrue(packet_mentions_hidden(14, encode_varint64(7), identities))
+        self.assertFalse(packet_mentions_hidden(14, encode_varint64(8), identities))
+        self.assertTrue(packet_mentions_hidden(124, encode_varint64(9801), identities))
+        self.assertFalse(packet_mentions_hidden(124, encode_varint64(2027), identities))
 
-    def test_firewall_blocks_locator_coordinates_but_allows_locator_hide(self) -> None:
+    def test_firewall_blocks_every_location_packet_of_hidden_player(self) -> None:
         identities = (self.identity,)
         coordinates = player_location_coordinates(
             self.identity, ReplayProfile(x=1.0, y=2.0, z=3.0)
@@ -596,7 +601,7 @@ class CacheAndFirewallTests(unittest.TestCase):
         self.assertTrue(
             packet_mentions_hidden(PLAYER_LOCATION, coordinates, identities)
         )
-        self.assertFalse(
+        self.assertTrue(
             packet_mentions_hidden(
                 PLAYER_LOCATION, player_location_hide(self.identity), identities
             )

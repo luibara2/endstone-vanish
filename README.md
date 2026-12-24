@@ -10,6 +10,10 @@ A protocol-pinned, per-viewer vanish plugin for [Endstone](https://github.com/En
 - Adds a session-scoped `/vanish` toggle.
 - Removes vanished players from the world, player list, locator bar, `/list`, and the public server-list player count for ordinary viewers.
 - Filters subsequent identity-bearing packets, including movement, skin, metadata, equipment, animation, effects, scoreboard data, maps, and waypoints.
+- Strips vanished players' ids from the owner, target, and passenger fields of arrows, items, mobs, and vehicles.
+- Drops sounds, particles, block-crack, and chest-lid effects that a vanished player causes, because they carry an exact position. An effect belongs to the nearest player within 8 blocks.
+- Never sends removal packets for a vanished player to clients that did not know them, so joining or quitting while hidden leaves no trace.
+- Answers `/tell`, `/msg`, and `/w` to a vanished player as if they were offline.
 - Restricts chat, death, quit, and skin-change messages from vanished players to authorized viewers.
 - Re-evaluates staff access while the server is running, so adding or removing the configured scoreboard tag updates visibility automatically.
 - Restores hidden players when they unvanish or when the plugin is disabled.
@@ -98,7 +102,7 @@ Before production use, validate the plugin on an isolated server with three clie
 
 ## Security boundary
 
-Vanish is an in-game network filter, not an access-control boundary inside the server process. The console, logs, other plugins, and Endstone's `server.online_players` API still know that the player exists. Server-side collision, mob targeting, item pickup, and world changes continue and may allow other players to infer a vanished player's presence.
+Vanish is an in-game network filter, not an access-control boundary inside the server process. The console, logs, other plugins, and Endstone's `server.online_players` API still know that the player exists. The filter works on what the server sends, so a modified client (ESP, x-ray, radar) has no vanished-player data to show. What it cannot hide is the world itself: blocks a vanished player breaks or places, items they drop or pick up, arrows, collisions, and mobs reacting to them stay visible. Clients that were online before `/vanish` already know that the player had joined and where they last were. For full secrecy, stay away from other players and do not touch the world while vanished.
 
 Another plugin can disclose information through custom messages or packets containing only derived world effects. Because Endstone has no native visibility API, this project should not be described as universally packet-complete until the smoke test above passes with the exact server version and plugin set in use. Malformed identity packets are cancelled and ambiguous map/shape packets are handled conservatively so the filter fails closed where the public API permits it.
 

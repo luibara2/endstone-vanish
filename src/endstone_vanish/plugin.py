@@ -30,9 +30,15 @@ from .protocol import (
     filter_locator_bar,
     filter_player_list,
     packet_mentions_hidden,
+    scrub_actor_references,
+    world_effect_position,
 )
 from .settings import load_settings
 from .state import PlayerIdentity, VanishRegistry
+
+EFFECT_RADIUS = 8.0
+DEPARTED_TICKS = 5
+MESSAGE_COMMANDS = frozenset({"tell", "msg", "w"})
 
 
 class VanishPlugin(Plugin):
@@ -66,6 +72,7 @@ class VanishPlugin(Plugin):
 
         self._registry = VanishRegistry(settings.admin_tag)
         self._cache = PacketCache(protocol)
+        self._departed: dict[UUID, PlayerIdentity] = {}
         self._control_depth = 0
         self._viewer_access: dict[UUID, bool] = {}
         self._warned_packet_ids: set[int] = set()
@@ -215,7 +222,7 @@ class VanishPlugin(Plugin):
                 self.logger.error(self._guard.admin_message())
                 self._notify_staff(self._guard.admin_message())
 
-        hidden = self._registry.identities()
+        hidden = (*self._registry.identities(), *self._departed.values())
         if not hidden:
             return
 
@@ -228,7 +235,9 @@ class VanishPlugin(Plugin):
         try:
             if event.packet_id == PLAYER_LIST:
                 filtered = filter_player_list(
-                    event.payload, self._registry.uuids(), self._guard.protocol
+                    event.payload,
+                    frozenset(identity.uuid for identity in hidden),
+                    self._guard.protocol,
                 )
                 if filtered is None:
                     event.cancel()
@@ -260,6 +269,14 @@ class VanishPlugin(Plugin):
                 return
             if packet_mentions_hidden(event.packet_id, event.payload, hidden):
                 event.cancel()
+                return
+            position = world_effect_position(event.packet_id, event.payload)
+            if position is not None and self._caused_by_hidden(position, viewer):
+                event.cancel()
+                return
+            scrubbed = scrub_actor_references(event.packet_id, event.payload, hidden)
+            if scrubbed != event.payload:
+                event.payload = scrubbed
         except ProtocolError:
             # An identity-bearing packet that cannot be parsed must never be
             # allowed through to an unauthorized or not-yet-logged-in client.
@@ -285,8 +302,12 @@ class VanishPlugin(Plugin):
         command_line = event.command.lstrip("/").strip()
         if not command_line:
             return
-        command_name = command_line.split(maxsplit=1)[0].lower()
-        if command_name not in {"list", "minecraft:list"}:
+        command_name, _, arguments = command_line.partition(" ")
+        command_name = command_name.lower().removeprefix("minecraft:")
+        if command_name in MESSAGE_COMMANDS:
+            self._refuse_message_to_hidden(event, arguments)
+            return
+        if command_name != "list":
             return
         if self._is_privileged(event.player):
             return
@@ -301,6 +322,19 @@ class VanishPlugin(Plugin):
             f"There are {len(visible)}/{self.server.max_players} players online:"
         )
         event.player.send_message(", ".join(visible) if visible else "No visible players.")
+
+    def _refuse_message_to_hidden(
+        self, event: PlayerCommandEvent, arguments: str
+    ) -> None:
+        if self._is_privileged(event.player):
+            return
+        target = arguments.lstrip().casefold()
+        for identity in self._registry.identities():
+            name = identity.name.casefold()
+            if target.startswith(f'"{name}"') or f"{target} ".startswith(f"{name} "):
+                event.cancel()
+                event.player.send_error_message("No targets matched selector")
+                return
 
     @event_handler(priority=EventPriority.HIGHEST)
     def on_player_join(self, event: PlayerJoinEvent) -> None:
@@ -320,7 +354,14 @@ class VanishPlugin(Plugin):
             event.quit_message = None
             self._broadcast_privileged(message, exclude=player_uuid)
 
-        self._registry.remove_session(player_uuid)
+        identity = self._registry.remove_session(player_uuid)
+        if identity is not None:
+            self._departed[player_uuid] = identity
+            self.server.scheduler.run_task(
+                self,
+                lambda: self._departed.pop(player_uuid, None),
+                delay=DEPARTED_TICKS,
+            )
         self._cache.forget(player_uuid)
         self._viewer_access.pop(player_uuid, None)
 
@@ -347,6 +388,34 @@ class VanishPlugin(Plugin):
         # A server-list ping has no authenticated viewer, so its count must be
         # the public (ordinary-viewer) count.
         event.num_players = max(0, event.num_players - len(self._registry.identities()))
+
+    def _caused_by_hidden(
+        self, position: tuple[float, float, float], viewer: Player | None
+    ) -> bool:
+        """Attribute an effect to the nearest player and report if they are hidden."""
+
+        nearest = EFFECT_RADIUS**2
+        hidden = False
+        dimension = self._dimension(viewer)
+        for player in self.server.online_players:
+            location = getattr(player, "location", None)
+            if location is None:
+                continue
+            if dimension is not None and self._dimension(player) != dimension:
+                continue
+            distance = sum(
+                (self._number(location, axis) - value) ** 2
+                for axis, value in zip("xyz", position)
+            )
+            if distance <= nearest:
+                nearest = distance
+                hidden = self._registry.is_vanished(self._uuid(player))
+        return hidden
+
+    @staticmethod
+    def _dimension(player: Player | None) -> str | None:
+        name = getattr(getattr(player, "dimension", None), "name", None)
+        return None if name is None else str(name)
 
     def _is_staff(self, player: Player) -> bool:
         if bool(getattr(player, "is_op", False)):
@@ -378,11 +447,13 @@ class VanishPlugin(Plugin):
             privileged = self._is_privileged(player)
             self._viewer_access[self._uuid(player)] = privileged
             self._warn_joined_staff(player)
+            if not privileged:
+                return
             for identity in self._registry.identities():
                 if identity.uuid == self._uuid(player):
                     continue
                 try:
-                    self._set_visible(player, identity, visible=privileged)
+                    self._set_visible(player, identity, visible=True)
                 except ProtocolError:
                     self.logger.warning(
                         f"Could not initialize vanish visibility for {player.name}: "
@@ -461,6 +532,7 @@ class VanishPlugin(Plugin):
             name=player.name,
             actor_id=int(player.id),
             runtime_id=int(player.runtime_id),
+            xuid=str(getattr(player, "xuid", "") or ""),
         )
 
     @classmethod

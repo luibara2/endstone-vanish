@@ -14,6 +14,7 @@ class PlayerIdentity:
     name: str
     actor_id: int
     runtime_id: int
+    xuid: str = ""
 
 
 class VanishRegistry:

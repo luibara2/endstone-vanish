@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import inspect
+import struct
 import sys
 import types
 import unittest
@@ -22,6 +23,9 @@ class CommandSender:
         self.messages: list[object] = []
 
     def send_message(self, message: object) -> None:
+        self.messages.append(message)
+
+    def send_error_message(self, message: object) -> None:
         self.messages.append(message)
 
 
@@ -182,7 +186,7 @@ class _LocatorGroups(dict):
     """A stable group handle per actor id, for any actor a test invents."""
 
     def __missing__(self, actor_id: int) -> UUID:
-        group = UUID(int=0xA0 + actor_id)
+        group = UUID(int=0xA0 + abs(actor_id))
         self[actor_id] = group
         return group
 
@@ -412,15 +416,15 @@ class VanishPluginTests(unittest.TestCase):
         self.plugin.on_packet_send(coordinates)
         self.assertTrue(coordinates.is_cancelled)
 
-        legitimate_hide = FakeEvent(
+        server_hide = FakeEvent(
             packet_id=protocol.PLAYER_LOCATION,
             payload=protocol.player_location_hide(
                 self.plugin._identity(self.subject)
             ),
             player=self.normal,
         )
-        self.plugin.on_packet_send(legitimate_hide)
-        self.assertFalse(legitimate_hide.is_cancelled)
+        self.plugin.on_packet_send(server_hide)
+        self.assertTrue(server_hide.is_cancelled)
 
         rejected_hide = FakeEvent(
             packet_id=protocol.PLAYER_LOCATION,
@@ -467,6 +471,90 @@ class VanishPluginTests(unittest.TestCase):
         self.plugin.on_player_command(admin_event)
         self.assertFalse(admin_event.is_cancelled)
 
+    def place(self, player: FakePlayer, x: float, y: float, z: float) -> None:
+        player.location = types.SimpleNamespace(x=x, y=y, z=z)
+
+    def send(self, packet_id: int, payload: bytes, viewer: FakePlayer) -> FakeEvent:
+        event = FakeEvent(packet_id=packet_id, payload=payload, player=viewer)
+        self.plugin.on_packet_send(event)
+        return event
+
+    def test_position_only_effects_of_hidden_player_are_dropped(self) -> None:
+        self.enter()
+        self.place(self.subject, 18.5, 81, 18.5)
+        self.place(self.normal, 2.5, 80, 2.5)
+        self.place(self.admin, 200, 80, 200)
+        text = protocol._wire_string
+        spot = struct.pack("<fff", 16, 81, 20)
+        away = struct.pack("<fff", 3, 80, 3)
+        varint = protocol.encode_varint64
+
+        def sound(where: bytes, source: str) -> bytes:
+            return (
+                text("hit") + where + varint(1) + text(source) + b"\x00\x00"
+                + struct.pack("<q", -1) + b"\x00"
+            )
+
+        near = {
+            25: varint(3600) + spot + varint(100),
+            26: varint(16) + varint(81) + varint(20) + varint(1) + varint(1),
+            86: text("random.pop") + varint(128) + varint(648) + varint(160) + b"\x00" * 8,
+            118: b"\x00" + varint(-1) + spot + text("minecraft:x") + b"\x00",
+            123: sound(spot, ""),
+        }
+        for packet_id, payload in near.items():
+            with self.subTest(packet_id=packet_id):
+                self.assertTrue(self.send(packet_id, payload, self.normal).is_cancelled)
+                self.assertFalse(self.send(packet_id, payload, self.admin).is_cancelled)
+        self.assertTrue(
+            self.send(123, sound(spot, "minecraft:player"), self.normal).is_cancelled
+        )
+        self.assertFalse(
+            self.send(123, sound(spot, "minecraft:cow"), self.normal).is_cancelled
+        )
+        self.assertFalse(
+            self.send(25, varint(3600) + away + varint(1), self.normal).is_cancelled
+        )
+        self.place(self.normal, 16, 81, 21)
+        self.assertFalse(self.send(25, near[25], self.normal).is_cancelled)
+
+    def test_owner_and_ability_ids_of_hidden_player_never_leave(self) -> None:
+        actor_id = -8589934591
+        self.subject.id = actor_id
+        self.enter()
+        encoded = protocol.encode_varint64(actor_id)
+        for packet_id in (13, 15, 39):
+            event = self.send(packet_id, b"\x55\x05\x07" + encoded + b"\x01", self.normal)
+            self.assertFalse(event.is_cancelled)
+            self.assertEqual(event.payload, b"\x55\x05\x07\x01\x01")
+        abilities = struct.pack("<q", actor_id) + b"\x01\x00\x00"
+        self.assertTrue(self.send(187, abilities, self.normal).is_cancelled)
+        self.assertFalse(self.send(187, abilities, self.admin).is_cancelled)
+
+    def test_messages_and_command_output_do_not_confirm_hidden_player(self) -> None:
+        self.enter()
+        for command in ("/tell Steve hi", '/w "steve" hi', "/minecraft:msg Steve"):
+            event = FakeEvent(player=self.normal, command=command)
+            self.plugin.on_player_command(event)
+            self.assertTrue(event.is_cancelled, command)
+        self.assertEqual(self.normal.messages[-1], "No targets matched selector")
+        for player, command in (
+            (self.normal, "/tell Admin where is Steve"),
+            (self.normal, "/tell Steven hi"),
+            (self.admin, "/tell Steve hi"),
+        ):
+            event = FakeEvent(player=player, command=command)
+            self.plugin.on_player_command(event)
+            self.assertFalse(event.is_cancelled, command)
+        output = protocol._wire_string("Alex, Steve")
+        self.assertTrue(self.send(79, output, self.normal).is_cancelled)
+
+    def test_chunks_are_never_dropped(self) -> None:
+        self.enter()
+        payload = protocol._wire_string("Steve") + protocol.uuid_to_wire(UUID(SUBJECT_UUID))
+        for packet_id in (58, 174):
+            self.assertFalse(self.send(packet_id, payload, self.normal).is_cancelled)
+
     def test_chat_death_and_skin_messages_only_reach_privileged(self) -> None:
         self.enter()
         self.subject.messages.clear()
@@ -508,6 +596,15 @@ class VanishPluginTests(unittest.TestCase):
         self.assertFalse(self.plugin._registry.is_vanished(self.subject.unique_id))
         self.assertFalse(self.plugin._cache.ready(self.subject.unique_id))
 
+        self.server.online_players = [self.normal, self.admin]
+        gone = protocol.player_list_remove(self.subject.unique_id)
+        despawn = protocol.encode_varint64(self.subject.id)
+        for packet_id, payload in ((63, gone), (14, despawn)):
+            self.assertTrue(self.send(packet_id, payload, self.normal).is_cancelled)
+            self.assertFalse(self.send(packet_id, payload, self.admin).is_cancelled)
+        self.server.scheduler.tasks[-1].callback()
+        self.assertFalse(self.send(63, gone, self.normal).is_cancelled)
+
         replacement = FakePlayer("Steve", SUBJECT_UUID, 70, 120)
         self.server.online_players = [replacement, self.normal, self.admin]
         join_event = FakeEvent(player=replacement, join_message="Steve joined")
@@ -521,7 +618,7 @@ class VanishPluginTests(unittest.TestCase):
         self.server.online_players.append(newcomer)
         self.plugin.on_player_join(FakeEvent(player=newcomer, join_message="joined"))
         self.server.scheduler.tasks[-1].callback()
-        self.assertEqual([item[0] for item in newcomer.packets], [341, 14, 63])
+        self.assertEqual(newcomer.packets, [])
 
         privileged = FakePlayer(
             "Staff", "00000000-0000-0000-0000-000000000013", 21, 31, ("admin",)
