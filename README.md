@@ -11,7 +11,7 @@ A protocol-pinned, per-viewer vanish plugin for [Endstone](https://github.com/En
 - Removes vanished players from the world, player list, locator bar, `/list`, and the public server-list player count for ordinary viewers.
 - Filters subsequent identity-bearing packets, including movement, skin, metadata, equipment, animation, effects, scoreboard data, maps, and waypoints.
 - Strips vanished players' ids from the owner, target, and passenger fields of arrows, items, mobs, and vehicles.
-- Drops sounds, particles, block-crack, and chest-lid effects that a vanished player causes, because they carry an exact position. An effect belongs to the nearest player within 8 blocks.
+- Drops sounds, particles, block-crack, and chest-lid effects that a vanished player causes, because they carry an exact position. An effect belongs to the nearest player within 8 blocks; the viewer counts only if they did something in the last second.
 - Never sends removal packets for a vanished player to clients that did not know them, so joining or quitting while hidden leaves no trace.
 - Answers `/tell`, `/msg`, and `/w` to a vanished player as if they were offline.
 - Restricts chat, death, quit, and skin-change messages from vanished players to authorized viewers.

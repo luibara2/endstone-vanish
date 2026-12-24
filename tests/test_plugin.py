@@ -40,6 +40,7 @@ class Command:
 
 class EventPriority:
     HIGHEST = 4
+    MONITOR = "monitor"
 
 
 def event_handler(function=None, **_kwargs):
@@ -72,6 +73,7 @@ def _install_endstone_stubs() -> None:
     event.EventPriority = EventPriority
     event.event_handler = event_handler
     for name in (
+        "PacketReceiveEvent",
         "PacketSendEvent",
         "PlayerChatEvent",
         "PlayerCommandEvent",
@@ -516,6 +518,10 @@ class VanishPluginTests(unittest.TestCase):
             self.send(25, varint(3600) + away + varint(1), self.normal).is_cancelled
         )
         self.place(self.normal, 16, 81, 21)
+        self.assertTrue(self.send(25, near[25], self.normal).is_cancelled)
+        self.plugin.on_packet_receive(
+            FakeEvent(packet_id=30, payload=b"", player=self.normal)
+        )
         self.assertFalse(self.send(25, near[25], self.normal).is_cancelled)
 
     def test_owner_and_ability_ids_of_hidden_player_never_leave(self) -> None:

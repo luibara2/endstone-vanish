@@ -1,11 +1,13 @@
 """Endstone adapter for the protocol-pinned vanish firewall."""
 
+from time import monotonic
 from uuid import UUID
 
 from endstone import Player
 from endstone.command import Command, CommandSender
 from endstone.event import (
     EventPriority,
+    PacketReceiveEvent,
     PacketSendEvent,
     PlayerChatEvent,
     PlayerCommandEvent,
@@ -37,6 +39,8 @@ from .settings import load_settings
 from .state import PlayerIdentity, VanishRegistry
 
 EFFECT_RADIUS = 8.0
+OWN_EFFECT_SECONDS = 1.0
+VIEWER_ACTION_PACKETS = frozenset({30, 36, 44})
 DEPARTED_TICKS = 5
 MESSAGE_COMMANDS = frozenset({"tell", "msg", "w"})
 
@@ -73,6 +77,7 @@ class VanishPlugin(Plugin):
         self._registry = VanishRegistry(settings.admin_tag)
         self._cache = PacketCache(protocol)
         self._departed: dict[UUID, PlayerIdentity] = {}
+        self._last_action: dict[UUID, float] = {}
         self._control_depth = 0
         self._viewer_access: dict[UUID, bool] = {}
         self._warned_packet_ids: set[int] = set()
@@ -283,6 +288,11 @@ class VanishPlugin(Plugin):
             event.cancel()
             self._warn_packet_once(event.packet_id, "cancelled malformed identity payload")
 
+    @event_handler(priority=EventPriority.MONITOR, ignore_cancelled=True)
+    def on_packet_receive(self, event: PacketReceiveEvent) -> None:
+        if event.packet_id in VIEWER_ACTION_PACKETS and event.player is not None:
+            self._last_action[self._uuid(event.player)] = monotonic()
+
     @event_handler(priority=EventPriority.HIGHEST, ignore_cancelled=True)
     def on_player_chat(self, event: PlayerChatEvent) -> None:
         if not self._registry.is_vanished(self._uuid(event.player)):
@@ -364,6 +374,7 @@ class VanishPlugin(Plugin):
             )
         self._cache.forget(player_uuid)
         self._viewer_access.pop(player_uuid, None)
+        self._last_action.pop(player_uuid, None)
 
     @event_handler(priority=EventPriority.HIGHEST)
     def on_player_death(self, event: PlayerDeathEvent) -> None:
@@ -392,12 +403,21 @@ class VanishPlugin(Plugin):
     def _caused_by_hidden(
         self, position: tuple[float, float, float], viewer: Player | None
     ) -> bool:
-        """Attribute an effect to the nearest player and report if they are hidden."""
+        """Attribute an effect to the nearest player and report if they are hidden.
+
+        The viewer is a candidate only right after acting, so a hidden player
+        standing next to them cannot be mistaken for the viewer.
+        """
 
         nearest = EFFECT_RADIUS**2
         hidden = False
         dimension = self._dimension(viewer)
+        viewer_uuid = None if viewer is None else self._uuid(viewer)
+        if monotonic() - self._last_action.get(viewer_uuid, -OWN_EFFECT_SECONDS) < OWN_EFFECT_SECONDS:
+            viewer_uuid = None
         for player in self.server.online_players:
+            if viewer_uuid is not None and self._uuid(player) == viewer_uuid:
+                continue
             location = getattr(player, "location", None)
             if location is None:
                 continue
