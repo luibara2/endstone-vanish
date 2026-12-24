@@ -12,6 +12,9 @@ from uuid import UUID
 
 SOURCE_ROOT = Path(__file__).parents[1] / "src"
 sys.path.insert(0, str(SOURCE_ROOT))
+sys.path.insert(0, str(Path(__file__).parent))
+
+from test_protocol import modern_add_entry
 
 
 class CommandSender:
@@ -263,6 +266,23 @@ class VanishPluginTests(unittest.TestCase):
         sender.messages.clear()
         plugin._warn_joined_staff(sender)
         self.assertIn("disabled", str(sender.messages[-1]))
+
+    def test_console_player_list_keeps_vanish_enabled_on_2259(self) -> None:
+        for platform_online_id in ("", "2535400000000000"):
+            with self.subTest(platform_online_id=platform_online_id):
+                plugin = VanishPlugin()
+                plugin.server = FakeServer([], protocol_version=2259)
+                plugin.config = {}
+                plugin.logger = FakeLogger()
+                plugin.on_enable()
+                payload = protocol.player_list_packet(
+                    [modern_add_entry(platform_online_id=platform_online_id)]
+                )
+                event = FakeEvent(packet_id=63, payload=payload, player=None)
+                plugin.on_packet_send(event)
+                self.assertTrue(plugin._guard.usable)
+                self.assertEqual(plugin.logger.errors, [])
+                self.assertFalse(event.is_cancelled)
 
     def test_malformed_config_warns_and_uses_defaults(self) -> None:
         plugin = VanishPlugin()

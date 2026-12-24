@@ -152,6 +152,149 @@ def player_list_add_entry(
     )
 
 
+def modern_add_entry(
+    player_uuid: UUID = STEVE_UUID,
+    platform_online_id: str = "",
+    pixel: bytes = b"\x00\x00\x00\x00",
+    animations: int = 0,
+    persona: bool = False,
+    build_platform: int = 7,
+) -> bytes:
+    pieces = b""
+    tints = b""
+    if persona:
+        pieces = b"".join(
+            [
+                string("piece"),
+                struct.pack("<I", 3),
+                uuid_to_wire(ALEX_UUID),
+                b"\x01",
+                string("product"),
+            ]
+        )
+        tints = string("persona_hair") + struct.pack("<iiii", 1, 2, 3, 4)
+    return b"".join(
+        [
+            encode_uvarint(1),
+            b"\x00",
+            uuid_to_wire(player_uuid),
+            encode_varint64(7),
+            string("Steve"),
+            string("2535400000000000"),
+            string("ABCDEF0123456789"),
+            string(platform_online_id),
+            struct.pack("<i", build_platform),
+            string("skin-id"),
+            string('{"geometry":{"default":"geometry.humanoid.custom"}}'),
+            struct.pack("<II", 64, 64),
+            string(pixel * 4096),
+            encode_uvarint(animations),
+            b"".join(animated_frame() for _ in range(animations)),
+            struct.pack("<II", 0, 0),
+            string(""),
+            string("null"),
+            string("1.26.70"),
+            string(""),
+            string(""),
+            string("full-id"),
+            b"\x01",
+            struct.pack("<i", 0),
+            encode_uvarint(int(persona)),
+            pieces,
+            encode_uvarint(int(persona)),
+            tints,
+            b"\x00\x01\x00\x01\x00",
+            string("true"),
+            string("hash"),
+            b"\x00\x00\x00",
+            struct.pack("<i", -1),
+        ]
+    )
+
+
+class ModernPlayerListTests(unittest.TestCase):
+    def test_every_platform_and_skin_shape_parses_with_exact_boundaries(self) -> None:
+        platforms = {
+            7: "",
+            13: "2535400000000000",
+            11: "1234567890123456789",
+            12: "0123456789abcdef",
+        }
+        for protocol in (2225, 2259, 2300):
+            for build_platform, online_id in platforms.items():
+                for pixel in (b"\x00\x00\x00\x00", b"\x40\x30\x20\xff"):
+                    for animations, persona in ((0, False), (2, True)):
+                        with self.subTest(
+                            protocol=protocol,
+                            build_platform=build_platform,
+                            pixel=pixel,
+                            persona=persona,
+                        ):
+                            first = modern_add_entry(
+                                STEVE_UUID,
+                                online_id,
+                                pixel,
+                                animations,
+                                persona,
+                                build_platform,
+                            )
+                            second = modern_add_entry(ALEX_UUID)
+                            entries = parse_player_list(
+                                player_list_packet([first, second]), protocol
+                            )
+                            self.assertEqual([e.raw for e in entries], [first, second])
+                            self.assertEqual(
+                                [e.uuid for e in entries], [STEVE_UUID, ALEX_UUID]
+                            )
+
+    def test_old_layout_rejects_console_entry_that_broke_0_1_8(self) -> None:
+        payload = player_list_packet([modern_add_entry(platform_online_id="2535400000000000")])
+        with self.assertRaisesRegex(ProtocolError, "trailing bytes"):
+            parse_player_list(payload, 2168)
+
+    def test_old_layout_is_kept_before_2225(self) -> None:
+        payload = player_list_packet([player_list_add_entry()])
+        for protocol in (2168, 2169, 2193):
+            self.assertEqual(len(parse_player_list(payload, protocol)), 1)
+        with self.assertRaises(ProtocolError):
+            parse_player_list(payload, 2225)
+
+    def test_filter_hides_console_player_and_keeps_the_others(self) -> None:
+        hidden = modern_add_entry(STEVE_UUID, "2535400000000000")
+        kept = modern_add_entry(ALEX_UUID, "1234567890123456789")
+        filtered = filter_player_list(
+            player_list_packet([hidden, kept]), frozenset({STEVE_UUID}), 2259
+        )
+        self.assertEqual(filtered, player_list_packet([kept]))
+
+    def test_cache_uses_its_protocol(self) -> None:
+        entry = modern_add_entry(STEVE_UUID, "2535400000000000")
+        cache = PacketCache(2259)
+        self.assertTrue(cache.capture(PLAYER_LIST, player_list_packet([entry])))
+        self.assertEqual(cache.player_list_add[STEVE_UUID], entry)
+
+    def test_fallback_packets_follow_the_protocol(self) -> None:
+        identity = PlayerIdentity(STEVE_UUID, "Steve", 7, 12)
+        profile = ReplayProfile(xuid="2535400000000000")
+        for protocol in (2168, 2259):
+            entry = fallback_player_list_entry(identity, profile, protocol)
+            self.assertEqual(
+                parse_player_list(player_list_packet([entry]), protocol)[0].raw, entry
+            )
+        with self.assertRaises(ProtocolError):
+            parse_player_list(
+                player_list_packet([fallback_player_list_entry(identity, profile, 2168)]),
+                2259,
+            )
+        no_cape = struct.pack("<II", 0, 0) + b"\x00"
+        self.assertIn(
+            no_cape + string("null"), fallback_player_list_entry(identity, profile, 2259)
+        )
+        old = fallback_add_player(identity, profile, 2193)
+        new = fallback_add_player(identity, profile, 2259)
+        self.assertEqual(new, old[:-5] + b"\x00" + old[-5:])
+
+
 class PrimitiveTests(unittest.TestCase):
     def test_uuid_wire_layout_matches_protocol(self) -> None:
         expected = bytes.fromhex("01000000000000000200000000000000")
@@ -177,7 +320,7 @@ class PlayerListTests(unittest.TestCase):
     def test_parse_protocol_2168_add_and_remove_variants(self) -> None:
         add = player_list_add_entry()
         remove = player_list_remove(ALEX_UUID)[1:]
-        entries = parse_player_list(player_list_packet([add, remove]))
+        entries = parse_player_list(player_list_packet([add, remove]), 2168)
         self.assertEqual(len(entries), 2)
         self.assertTrue(entries[0].is_add)
         self.assertEqual(entries[0].uuid, STEVE_UUID)
@@ -194,27 +337,29 @@ class PlayerListTests(unittest.TestCase):
         visible = player_list_add_entry(ALEX_UUID, "Alex", 8)
         remove = player_list_remove(STEVE_UUID)[1:]
         payload = player_list_packet([hidden, visible, remove])
-        filtered = filter_player_list(payload, frozenset({STEVE_UUID}))
+        filtered = filter_player_list(payload, frozenset({STEVE_UUID}), 2168)
         self.assertIsNotNone(filtered)
-        entries = parse_player_list(filtered or b"")
+        entries = parse_player_list(filtered or b"", 2168)
         self.assertEqual([entry.uuid for entry in entries], [ALEX_UUID, STEVE_UUID])
         self.assertTrue(entries[1].is_remove)
 
     def test_filter_cancels_packet_when_all_entries_are_hidden_adds(self) -> None:
         payload = player_list_packet([player_list_add_entry()])
-        self.assertIsNone(filter_player_list(payload, frozenset({STEVE_UUID})))
+        self.assertIsNone(filter_player_list(payload, frozenset({STEVE_UUID}), 2168))
 
     def test_malformed_player_list_is_rejected(self) -> None:
         with self.assertRaises(ProtocolError):
-            parse_player_list(b"\x01\x01\x00")
+            parse_player_list(b"\x01\x01\x00", 2168)
         with self.assertRaises(ProtocolError):
-            parse_player_list(player_list_packet([player_list_add_entry()]) + b"x")
+            parse_player_list(
+                player_list_packet([player_list_add_entry()]) + b"x", 2168
+            )
 
 
 class CacheAndFirewallTests(unittest.TestCase):
     def setUp(self) -> None:
         self.identity = PlayerIdentity(STEVE_UUID, "Steve", 7, 12)
-        self.cache = PacketCache()
+        self.cache = PacketCache(2168)
         self.add_player = add_player_payload()
         self.list_payload = player_list_packet([player_list_add_entry()])
 
@@ -247,8 +392,8 @@ class CacheAndFirewallTests(unittest.TestCase):
             skin_height=1,
             skin_data=b"\x01\x02\x03\x04",
         )
-        add_player = fallback_add_player(self.identity, profile)
-        list_entry = fallback_player_list_entry(self.identity, profile)
+        add_player = fallback_add_player(self.identity, profile, 2168)
+        list_entry = fallback_player_list_entry(self.identity, profile, 2168)
 
         self.assertEqual(
             parse_add_player_header(add_player),
@@ -258,7 +403,7 @@ class CacheAndFirewallTests(unittest.TestCase):
             struct.unpack_from("<fff", add_player, 24),
             (1.0, 2.0, 3.0),
         )
-        parsed_entries = parse_player_list(player_list_packet([list_entry]))
+        parsed_entries = parse_player_list(player_list_packet([list_entry]), 2168)
         self.assertEqual(len(parsed_entries), 1)
         self.assertTrue(parsed_entries[0].is_add)
         self.assertEqual(parsed_entries[0].uuid, STEVE_UUID)
@@ -310,7 +455,7 @@ class CacheAndFirewallTests(unittest.TestCase):
         for frames in (1, 2, 5):
             payload = player_list_packet([player_list_add_entry(animations=frames)])
 
-            entries = parse_player_list(payload)
+            entries = parse_player_list(payload, 2168)
 
             self.assertEqual(len(entries), 1)
             self.assertTrue(entries[0].is_add)
@@ -327,7 +472,7 @@ class CacheAndFirewallTests(unittest.TestCase):
             ]
         )
 
-        entries = parse_player_list(payload)
+        entries = parse_player_list(payload, 2168)
 
         self.assertEqual([e.uuid for e in entries], [STEVE_UUID, ALEX_UUID])
 

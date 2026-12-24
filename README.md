@@ -3,7 +3,7 @@
 A protocol-pinned, per-viewer vanish plugin for [Endstone](https://github.com/EndstoneMC/endstone). It removes vanished players from ordinary clients while keeping them visible to trusted staff and other vanished players.
 
 > [!IMPORTANT]
-> This release was written against **Endstone 0.11.x**, **Bedrock protocol 2168** (BDS 1.26.44) and verified live on **Endstone 0.11.18 / BDS 1.26.71 / protocol 2259**. It no longer refuses to start on another protocol. Instead it checks the real server packets: `/vanish` stays off until a PlayerList packet from the server parses exactly with the known layout. If a live packet does not parse, `/vanish` is disabled, the console logs an error, and operators and players with the admin tag are told on join. Players that are already vanished stay filtered (fail closed).
+> This release knows the packet layouts of **Bedrock protocol 2168** (BDS 1.26.44) and of **protocols 2225 to 2259**, and was tested live on **Endstone 0.11.18 / BDS 1.26.71 / protocol 2259**. Newer protocols are assumed to use the latest known layout. Instead it checks the real server packets: on an untested protocol `/vanish` stays off until a PlayerList packet from the server parses exactly with the known layout. If a live packet does not parse, `/vanish` is disabled, the console logs an error, and operators and players with the admin tag are told on join. Players that are already vanished stay filtered (fail closed).
 
 ## What it does
 
@@ -22,7 +22,7 @@ Authorized viewers are players who are themselves vanished, who are server opera
 | --- | --- |
 | Endstone | `0.11.x` / API `0.11` (live-verified on `0.11.18`) |
 | Bedrock Dedicated Server | `1.26.44`, live-verified on `1.26.71` |
-| Bedrock network protocol | `2168` tested; other protocols are verified live at runtime |
+| Bedrock network protocol | `2168` and `2259` tested; other protocols are checked live at runtime |
 | Python | `3.11+` |
 
 Endstone does not currently expose a native player-visibility API, so this plugin uses the writable [`PacketSendEvent`](https://endstone.dev/latest/reference/python/event/#endstone.event.PacketSendEvent) and protocol layouts published by [EndstoneMC/bedrock-protocol](https://github.com/EndstoneMC/bedrock-protocol) and [EndstoneMC/protocol-docs](https://github.com/EndstoneMC/protocol-docs).
@@ -34,7 +34,7 @@ Minecraft for Windows `1.26.4403` requires the locator-hide packet's nested comp
 1. Download the wheel from the [latest GitHub release](https://github.com/luibara2/endstone-vanish/releases/latest), or build it as described below.
 2. Copy the downloaded `endstone_vanish-*.whl` into the server's `plugins/` directory.
 3. Start an Endstone `0.11.x` server.
-4. Check the log. On protocol 2168 it reports enabled. On any other protocol it warns, then reports `live packet check passed` after the first player joins. If it logs a failed check, update the plugin; `/vanish` stays disabled until then.
+4. Check the log. On protocols 2168 and 2259 it reports enabled. On any other protocol it warns, then reports `live packet check passed` after the first player joins. If it logs a failed check, update the plugin; `/vanish` stays disabled until then.
 
 ## Usage
 

@@ -20,17 +20,21 @@ class ProtocolGuard:
     latches the failed state until the plugin is enabled again.
     """
 
-    def __init__(self, protocol: int, tested_protocol: int) -> None:
+    def __init__(self, protocol: int, tested_protocols: frozenset[int]) -> None:
         self.protocol = protocol
-        self.tested_protocol = tested_protocol
+        self.tested_protocols = tested_protocols
         self.state = (
-            GuardState.VERIFIED if protocol == tested_protocol else GuardState.PENDING
+            GuardState.VERIFIED if protocol in tested_protocols else GuardState.PENDING
         )
         self.failure: str | None = None
 
     @property
     def is_tested_protocol(self) -> bool:
-        return self.protocol == self.tested_protocol
+        return self.protocol in self.tested_protocols
+
+    @property
+    def tested_list(self) -> str:
+        return ", ".join(str(value) for value in sorted(self.tested_protocols))
 
     @property
     def usable(self) -> bool:
@@ -51,10 +55,9 @@ class ProtocolGuard:
 
     def admin_message(self) -> str:
         return (
-            f"Vanish is disabled: Bedrock protocol {self.protocol} does not match "
-            f"the packet layouts it was tested on ({self.tested_protocol}) and a live "
-            f"check failed ({self.failure}). /vanish is refused; players that are "
-            "already vanished stay filtered. Update the plugin."
+            "Vanish is disabled: a live packet check failed on Bedrock protocol "
+            f"{self.protocol} ({self.failure}; tested protocols: {self.tested_list}). "
+            "/vanish is refused; players that are already vanished stay filtered. Update the plugin."
         )
 
     def pending_message(self) -> str:

@@ -1,8 +1,9 @@
-"""Bedrock protocol 2168 helpers used by the per-viewer packet firewall.
+"""Bedrock protocol helpers used by the per-viewer packet firewall.
 
-This module deliberately supports exactly one protocol.  The plugin checks the
-server protocol before registering the listener so a protocol change cannot
-silently turn a parse failure into a privacy leak.
+Two layouts are known: protocol 2168 and the one introduced by protocol 2225,
+which moved the PlayFab id out of the skin and into the PlayerList entry and
+added optional passenger data to AddPlayer.  Every function whose layout differs
+takes the server protocol explicitly, so no caller can fall back to an old one.
 """
 
 from __future__ import annotations
@@ -13,7 +14,10 @@ from uuid import UUID
 
 from .state import PlayerIdentity
 
-SUPPORTED_PROTOCOL = 2168
+TESTED_PROTOCOLS = frozenset({2168, 2259})
+ENTRY_PLAYFAB_ID_PROTOCOL = 2225
+PASSENGER_DATA_PROTOCOL = 2225
+JSON_GEOMETRY_PROTOCOL = 2225
 
 ADD_PLAYER = 12
 REMOVE_ACTOR = 14
@@ -25,7 +29,7 @@ VERIFIED_PACKETS = frozenset({ADD_PLAYER, PLAYER_LIST, PLAYER_LOCATION, LOCATOR_
 
 
 class ProtocolError(ValueError):
-    """Raised when a protocol-2168 payload is malformed or inconsistent."""
+    """Raised when a payload is malformed or inconsistent."""
 
 
 def encode_uvarint(value: int) -> bytes:
@@ -169,10 +173,11 @@ def _skip_skin_image(reader: BufferReader) -> None:
     reader.string_bytes()
 
 
-def _skip_serialized_skin(reader: BufferReader) -> None:
-    # id, playFab id, resource patch
-    for _ in range(3):
+def _skip_serialized_skin(reader: BufferReader, protocol: int) -> None:
+    reader.string_bytes()
+    if protocol < ENTRY_PLAYFAB_ID_PROTOCOL:
         reader.string_bytes()
+    reader.string_bytes()
     _skip_skin_image(reader)
 
     for _ in range(reader.uvarint(bits=32)):
@@ -212,7 +217,7 @@ def _skip_serialized_skin(reader: BufferReader) -> None:
     reader.string_bytes()  # profile hash, added in protocol 2168
 
 
-def parse_player_list(payload: bytes) -> tuple[PlayerListEntry, ...]:
+def parse_player_list(payload: bytes, protocol: int) -> tuple[PlayerListEntry, ...]:
     reader = BufferReader(payload)
     count = reader.uvarint(bits=32)
     if count > 10_000:
@@ -232,9 +237,11 @@ def parse_player_list(payload: bytes) -> tuple[PlayerListEntry, ...]:
             reader.varint(bits=64)  # actor unique id
             reader.string_bytes()  # player name
             reader.string_bytes()  # XUID
+            if protocol >= ENTRY_PLAYFAB_ID_PROTOCOL:
+                reader.string_bytes()
             reader.string_bytes()  # platform online id
             reader.skip(4)  # build platform int32
-            _skip_serialized_skin(reader)
+            _skip_serialized_skin(reader, protocol)
             reader.skip(3)  # teacher, host and sub-client bools
             reader.skip(4)  # player color
         else:
@@ -284,7 +291,7 @@ class LocatorBarEntry:
 
 
 def parse_locator_bar(payload: bytes) -> tuple[LocatorBarEntry, ...]:
-    """Parse a protocol-2168 LocatorBar packet into its waypoints."""
+    """Parse a LocatorBar packet into its waypoints."""
 
     reader = BufferReader(payload)
     count = reader.uvarint(bits=32)
@@ -365,7 +372,7 @@ def filter_locator_bar(
 
 
 def player_location_at(identity: PlayerIdentity, x: float, y: float, z: float) -> bytes:
-    """Encode a protocol-2168 locator-bar coordinates update at an explicit point."""
+    """Encode a locator-bar coordinates update at an explicit point."""
 
     return b"".join(
         (
@@ -381,13 +388,13 @@ def player_location_at(identity: PlayerIdentity, x: float, y: float, z: float) -
 def player_location_coordinates(
     identity: PlayerIdentity, profile: ReplayProfile
 ) -> bytes:
-    """Encode a protocol-2168 locator-bar coordinates update."""
+    """Encode a locator-bar coordinates update."""
 
     return player_location_at(identity, profile.x, profile.y, profile.z)
 
 
 def player_location_hide(identity: PlayerIdentity) -> bytes:
-    """Encode a protocol-2168 PlayerLocation hide for one player.
+    """Encode a PlayerLocation hide for one player.
 
     Kept for completeness and to pin the encoding, but **not used by
     hide_packets** - see there for why. HiddenLocation does not remove a locator
@@ -407,7 +414,7 @@ def player_location_hide(identity: PlayerIdentity) -> bytes:
 
 
 def parse_player_location(payload: bytes) -> PlayerLocationRecord:
-    """Parse the protocol-2168 tagged PlayerLocation payload."""
+    """Parse the tagged PlayerLocation payload."""
 
     reader = BufferReader(payload)
     actor_id = reader.varint(bits=64)
@@ -450,8 +457,13 @@ def _validated_cape(profile: ReplayProfile) -> tuple[int, int, bytes]:
     return 0, 0, b""
 
 
-def fallback_player_list_entry(identity: PlayerIdentity, profile: ReplayProfile) -> bytes:
-    """Build a minimal classic-skin PlayerList AddEntry for protocol 2168."""
+def fallback_player_list_entry(
+    identity: PlayerIdentity, profile: ReplayProfile, protocol: int
+) -> bytes:
+    """Build a minimal classic-skin PlayerList AddEntry for the given protocol."""
+
+    playfab_in_entry = protocol >= ENTRY_PLAYFAB_ID_PROTOCOL
+    geometry = "null" if protocol >= JSON_GEOMETRY_PROTOCOL else ""
 
     skin_width, skin_height, skin_data = _validated_skin(profile)
     cape_width, cape_height, cape_data = _validated_cape(profile)
@@ -460,14 +472,14 @@ def fallback_player_list_entry(identity: PlayerIdentity, profile: ReplayProfile)
     serialized_skin = b"".join(
         (
             _wire_string(skin_id),
-            _wire_string(""),  # PlayFab id is not exposed by Endstone.
+            b"" if playfab_in_entry else _wire_string(""),
             _wire_string(resource_patch),
             pack("<II", skin_width, skin_height),
             _wire_bytes(skin_data),
             encode_uvarint(0),  # animated images
             pack("<II", cape_width, cape_height),
             _wire_bytes(cape_data),
-            _wire_string(""),  # geometry data; resource patch selects built-in geometry
+            _wire_string(geometry),
             _wire_string(""),  # minimum engine version
             _wire_string(""),  # animation data
             _wire_string(profile.cape_id),
@@ -489,6 +501,7 @@ def fallback_player_list_entry(identity: PlayerIdentity, profile: ReplayProfile)
             encode_varint64(identity.actor_id),
             _wire_string(identity.name),
             _wire_string(profile.xuid),
+            _wire_string("") if playfab_in_entry else b"",
             _wire_string(""),  # platform online id is not exposed by Endstone
             pack("<i", -1),  # unknown build platform
             serialized_skin,
@@ -498,8 +511,10 @@ def fallback_player_list_entry(identity: PlayerIdentity, profile: ReplayProfile)
     )
 
 
-def fallback_add_player(identity: PlayerIdentity, profile: ReplayProfile) -> bytes:
-    """Build a minimal valid AddPlayer payload for protocol 2168."""
+def fallback_add_player(
+    identity: PlayerIdentity, profile: ReplayProfile, protocol: int
+) -> bytes:
+    """Build a minimal valid AddPlayer payload for the given protocol."""
 
     permission = 2 if profile.is_operator else 1
     command_permission = 2 if profile.is_operator else 0
@@ -541,16 +556,19 @@ def fallback_add_player(identity: PlayerIdentity, profile: ReplayProfile) -> byt
             encode_uvarint(0),  # float properties
             abilities,
             encode_uvarint(0),  # actor links
+            b"\x00" if protocol >= PASSENGER_DATA_PROTOCOL else b"",
             _wire_string(""),  # device id is intentionally not replayed
             pack("<i", -1),  # unknown build platform
         )
     )
 
 
-def filter_player_list(payload: bytes, hidden: frozenset[UUID]) -> bytes | None:
+def filter_player_list(
+    payload: bytes, hidden: frozenset[UUID], protocol: int
+) -> bytes | None:
     """Remove hidden add entries; return None when nothing may be sent."""
 
-    entries = parse_player_list(payload)
+    entries = parse_player_list(payload, protocol)
     kept = [entry.raw for entry in entries if not (entry.is_add and entry.uuid in hidden)]
     if not kept:
         return None
@@ -570,7 +588,8 @@ def parse_add_player_header(payload: bytes) -> tuple[UUID, str, int]:
 class PacketCache:
     """Replayable server-authored packets, indexed without storing private logs."""
 
-    def __init__(self) -> None:
+    def __init__(self, protocol: int) -> None:
+        self.protocol = protocol
         self.add_player: dict[UUID, bytes] = {}
         self.player_list_add: dict[UUID, bytes] = {}
         self.player_skin: dict[UUID, bytes] = {}
@@ -589,7 +608,7 @@ class PacketCache:
             self.add_player[player_uuid] = bytes(payload)
         elif packet_id == PLAYER_LIST:
             verified = False
-            for entry in parse_player_list(payload):
+            for entry in parse_player_list(payload, self.protocol):
                 if entry.is_add:
                     verified = True
                     self.player_list_add[entry.uuid] = entry.raw
@@ -621,9 +640,12 @@ class PacketCache:
         """Fill missing replay records and report whether fallback was needed."""
 
         used_fallback = not self.ready(identity.uuid)
-        self.add_player.setdefault(identity.uuid, fallback_add_player(identity, profile))
+        self.add_player.setdefault(
+            identity.uuid, fallback_add_player(identity, profile, self.protocol)
+        )
         self.player_list_add.setdefault(
-            identity.uuid, fallback_player_list_entry(identity, profile)
+            identity.uuid,
+            fallback_player_list_entry(identity, profile, self.protocol),
         )
         self._actor_uuids[identity.actor_id] = identity.uuid
         self.player_location[identity.uuid] = player_location_coordinates(
@@ -888,7 +910,7 @@ def _special_actor_ids(packet_id: int, payload: bytes) -> tuple[set[int], set[in
 def packet_mentions_hidden(
     packet_id: int, payload: bytes, identities: tuple[PlayerIdentity, ...]
 ) -> bool:
-    """Return whether a protocol-2168 packet exposes any hidden identity.
+    """Return whether a packet exposes any hidden identity.
 
     Malformed identity-bearing packets raise ProtocolError.  The caller must
     cancel them (fail closed), never pass them through after an exception.

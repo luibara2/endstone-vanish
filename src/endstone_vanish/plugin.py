@@ -24,7 +24,7 @@ from .protocol import (
     PacketCache,
     ProtocolError,
     ReplayProfile,
-    SUPPORTED_PROTOCOL,
+    TESTED_PROTOCOLS,
     LOCATOR_BAR,
     VERIFIED_PACKETS,
     filter_locator_bar,
@@ -57,7 +57,7 @@ class VanishPlugin(Plugin):
 
     def on_enable(self) -> None:
         protocol = int(self.server.protocol_version)
-        self._guard = ProtocolGuard(protocol, SUPPORTED_PROTOCOL)
+        self._guard = ProtocolGuard(protocol, TESTED_PROTOCOLS)
 
         self.save_default_config()
         settings, warnings = load_settings(self.config)
@@ -65,7 +65,7 @@ class VanishPlugin(Plugin):
             self.logger.warning(f"Vanish configuration: {warning}")
 
         self._registry = VanishRegistry(settings.admin_tag)
-        self._cache = PacketCache()
+        self._cache = PacketCache(protocol)
         self._control_depth = 0
         self._viewer_access: dict[UUID, bool] = {}
         self._warned_packet_ids: set[int] = set()
@@ -85,8 +85,8 @@ class VanishPlugin(Plugin):
             )
         else:
             self.logger.warning(
-                f"Vanish: protocol {protocol} differs from the tested "
-                f"{SUPPORTED_PROTOCOL}. /vanish stays off until a live packet check "
+                f"Vanish: protocol {protocol} is not one of the tested protocols "
+                f"({self._guard.tested_list}). /vanish stays off until a live packet check "
                 "passes (the next player join)."
             )
 
@@ -144,7 +144,7 @@ class VanishPlugin(Plugin):
         identity = self._identity(player)
         if self._cache.ensure_fallback(identity, self._replay_profile(player)):
             self.logger.warning(
-                f"Server-authored replay was unavailable; using a protocol-{SUPPORTED_PROTOCOL} "
+                "Server-authored replay was unavailable; using a synthesized "
                 "fallback until the server emits replacement packets."
             )
         regular_viewers = [
@@ -227,7 +227,9 @@ class VanishPlugin(Plugin):
 
         try:
             if event.packet_id == PLAYER_LIST:
-                filtered = filter_player_list(event.payload, self._registry.uuids())
+                filtered = filter_player_list(
+                    event.payload, self._registry.uuids(), self._guard.protocol
+                )
                 if filtered is None:
                     event.cancel()
                 elif filtered != event.payload:
